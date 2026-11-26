@@ -1,0 +1,58 @@
+# =====================================================================
+#  CONFIGURAÇÃO DO ROBÔ DE PROMOÇÕES — é só este arquivo que você edita
+# =====================================================================
+# Dica: para editar no GitHub, abra este arquivo e clique no lápis ✏️.
+# Linhas que começam com # são comentários (o robô ignora).
+
+# ---------------------------------------------------------------------
+# 1) ALERTAS SÓ PARA VOCÊ (vão para o seu Telegram, não para o canal)
+# ---------------------------------------------------------------------
+alertas_pessoais:
+  - nome: "PS5 mais barato"
+    buscas: ["playstation 5", "ps5 slim", "console ps5"]
+    fontes: [mercadolivre, shopee]
+    preco_minimo: 1500        # abaixo disso é acessório/golpe, ignora
+    preco_alvo: 3700          # avisa quando achar por até este valor
+    preco_bug: 3000           # abaixo disso: ALERTA DE BUG 🚨
+    precisa_ter: ["ps5", "playstation 5", "playstation®5"]   # pelo menos uma
+    nao_pode_ter: ["capa", "case", "skin", "adesivo", "suporte", "base de carregamento",
+                   "cooler", "usado", "usada", "seminovo", "recondicionado", "vitrine",
+                   "defeito", "peças", "pecas", "réplica", "replica", "aluguel",
+                   "leitor de disco avulso", "somente o leitor", "caixa vazia"]
+    tambem_postar_no_canal: true   # se achar bom preço, posta no canal também
+
+# ---------------------------------------------------------------------
+# 2) OFERTAS PARA O CANAL / GRUPO
+# ---------------------------------------------------------------------
+canal:
+  desconto_minimo: 35        # % de desconto mínimo para postar
+  nota_minima: 4.5           # nota mínima do produto (Shopee)
+  vendas_minimas: 30         # nº mínimo de vendas (Shopee) — evita golpe
+  max_posts_por_rodada: 4    # para não lotar o canal
+  max_posts_por_dia: 40
+  repostar_depois_de_horas: 48   # não repete a mesma oferta antes disso
+  horario_silencioso: [0, 0]     # [0, 0] = posta 24h. Para pausar de madrugada, use [0, 7]
+
+  categorias:
+    - nome: "Casa e cozinha"
+      buscas: ["air fryer", "panela elétrica", "aspirador robô", "jogo de panelas", "cafeteira"]
+    - nome: "Eletrônicos"
+      buscas: ["fone bluetooth", "smartwatch", "caixa de som bluetooth", "power bank", "smart tv"]
+    - nome: "Games"
+      buscas: ["controle ps5", "jogo ps5", "headset gamer"]
+    - nome: "Beleza"
+      buscas: ["perfume", "secador de cabelo", "chapinha", "kit skincare"]
+
+# ---------------------------------------------------------------------
+# 3) CUPONS (o robô coloca no post quando a oferta for da loja)
+#    Coloque aqui os cupons que você receber como afiliada.
+# ---------------------------------------------------------------------
+cupons:
+  shopee: []        # ex.: ["SHOPEEBF20 — R$ 20 off acima de R$ 150"]
+  mercadolivre: []  # ex.: ["MELIBF — 10% off (limite R$ 50)"]
+
+# ---------------------------------------------------------------------
+# 4) TEXTO DO SEU GRUPO
+# ---------------------------------------------------------------------
+assinatura: "📢 Mais promoções no grupo!"
+link_do_grupo: ""   # cole aqui o link de convite do seu grupo/canal, se quiser
