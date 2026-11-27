@@ -1,0 +1,48 @@
+name: Robô de promoções
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+    inputs:
+      modo:
+        description: "normal ou diagnostico"
+        required: false
+        default: "normal"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: robo
+  cancel-in-progress: false
+
+jobs:
+  rodar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Rodar o robô
+        env:
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          CANAL_ID: ${{ secrets.CANAL_ID }}
+          MEU_CHAT_ID: ${{ secrets.MEU_CHAT_ID }}
+          SHOPEE_APP_ID: ${{ secrets.SHOPEE_APP_ID }}
+          SHOPEE_SECRET: ${{ secrets.SHOPEE_SECRET }}
+          ML_MATT_WORD: ${{ secrets.ML_MATT_WORD }}
+          ML_MATT_TOOL: ${{ secrets.ML_MATT_TOOL }}
+          MODO: ${{ github.event.inputs.modo || 'normal' }}
+        run: python robo.py
+      - name: Guardar histórico de preços
+        if: always()
+        run: |
+          git config user.name "robo-promocoes"
+          git config user.email "robo@users.noreply.github.com"
+          git add dados/estado.json
+          git diff --cached --quiet || (git commit -m "histórico de preços [skip ci]" && git pull --rebase -X ours && git push) || true
