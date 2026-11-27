@@ -91,6 +91,8 @@ def carregar_estado():
     e.setdefault("tg_offset", 0)
     e.setdefault("canais_lidos", {})
     e.setdefault("cupons_postados", {})
+    e.setdefault("pendentes", {})
+    e.setdefault("ofertas_vistas", {})
     return e
 
 
@@ -103,7 +105,7 @@ def salvar_estado(e):
             e["hist"][k] = pts
         else:
             del e["hist"][k]
-    for grupo in ("postados", "pessoais", "cupons_postados"):
+    for grupo in ("postados", "pessoais", "cupons_postados", "ofertas_vistas"):
         for k in list(e[grupo]):
             if e[grupo][k].get("ts", 0) < lim:
                 del e[grupo][k]
@@ -427,16 +429,24 @@ def tg(metodo, **dados):
     return r
 
 
+def _msg_id(r):
+    try:
+        return r.json()["result"]["message_id"]
+    except Exception:
+        return True
+
+
 def enviar_post(chat, texto_html, imagem=None):
+    """Envia e devolve o id da mensagem (ou False se falhar)."""
     if not chat:
         return False
     if imagem and len(texto_html) <= 1000:
         r = tg("sendPhoto", chat_id=chat, photo=imagem, caption=texto_html, parse_mode="HTML")
         if r is not None and r.ok:
-            return True
+            return _msg_id(r)
     r = tg("sendMessage", chat_id=chat, text=texto_html, parse_mode="HTML",
            disable_web_page_preview="false")
-    return bool(r is not None and r.ok)
+    return _msg_id(r) if (r is not None and r.ok) else False
 
 
 def enviar_texto(chat, texto):
@@ -453,33 +463,76 @@ def _num(txt):
     return preco_de_texto(txt)
 
 
-RE_CUPOM_VALOR = re.compile(
-    r"R\$\s*([\d.]+(?:,\d{1,2})?)\s*(?:OFF|de desconto)\s*(?:em|acima de|nas compras acima de|a partir de|min(?:imo)?\.?)?\s*R\$\s*([\d.]+(?:,\d{1,2})?)"
-    r"[^\n]*?(?:[:\-–]\s*|\s)([A-Z0-9]{5,20})\b", re.I)
-RE_CUPOM_PCT = re.compile(
-    r"(\d{1,2})\s*%\s*(?:OFF|de desconto)[^\n]*?(?:em|acima de|a partir de|min(?:imo)?\.?)\s*R\$\s*([\d.]+(?:,\d{1,2})?)"
-    r"(?:[^\n]*?(?:at[eé]|limite(?: de)?|m[aá]x(?:imo)?)\s*R\$\s*([\d.]+(?:,\d{1,2})?))?"
-    r"[^\n]*?(?:[:\-–]\s*|\s)([A-Z0-9]{5,20})\b", re.I)
+PALAVRAS_NAO_CODIGO = {
+    "TODO", "TODOS", "SITE", "OFF", "CUPOM", "CUPONS", "MERCADO", "LIVRE", "FRETE", "GRATIS", "GRÁTIS",
+    "ACIMA", "PIX", "BLACK", "FRIDAY", "LINK", "RESGATE", "RESGATAR", "APP", "LOJA", "LOJAS", "OFERTA",
+    "OFERTAS", "PROMO", "PROMOÇÃO", "PROMOCAO", "DESCONTO", "VALIDO", "VÁLIDO", "HOJE", "AGORA", "NOVO",
+    "NOVOS", "ATIVE", "USE", "CORRE", "CORRAM", "LIMITADO", "LIMITADOS", "PRIMEIRA", "COMPRA", "MELI",
+    "ANÚNCIO", "ANUNCIO", "CARRINHO", "CÓDIGO", "CODIGO", "AVISO", "URGENTE", "ATENÇÃO", "ATENCAO",
+    "SELECIONADOS", "PRODUTOS", "CATEGORIA", "ELETRÔNICOS", "ELETRONICOS", "MODA", "BELEZA", "GAMES"}
+_V = r"R\$\s*([\d.]+(?:,\d{1,2})?)"
+RE_VAL = re.compile(_V + r"\s*(?:OFF|de\s+desconto|de\s+desc\.?|desconto)", re.I)
+RE_PCT = re.compile(r"(\d{1,2})\s*%\s*(?:OFF|de\s+desconto|desconto)?", re.I)
+RE_MIN = re.compile(r"(?:\bem\b|acima\s+de|a\s+partir\s+de|m[ií]n(?:imo)?\.?(?:\s+de)?|compras?\s+(?:acima\s+)?de|pedidos?\s+(?:acima\s+)?de|>=?)\s*" + _V, re.I)
+RE_LIM = re.compile(r"(?:at[eé]|limite(?:\s+de)?|m[aá]x(?:imo)?\.?(?:\s+de)?)\s*" + _V, re.I)
+RE_COD = re.compile(r"(?<![\w/.@-])([A-Z0-9]{5,20})(?![\w/.-])")
+
+
+def _codigos(trecho):
+    out = []
+    for m in RE_COD.finditer(trecho):
+        c = m.group(1)
+        if c in PALAVRAS_NAO_CODIGO or c.isdigit() or not re.search(r"[A-Z]", c):
+            continue
+        out.append(c)
+    return out
+
+
+def _cupom_do_trecho(t):
+    """Um trecho (linha) com valor + código, em qualquer ordem."""
+    t1 = re.sub(r"https?://\S+", " ", t)
+    cods = _codigos(t1)
+    if not cods:
+        return None
+    mv, mp = RE_VAL.search(t1), RE_PCT.search(t1)
+    if mv:
+        tipo, valor = "valor", _num(mv.group(1))
+    elif mp:
+        tipo, valor = "pct", int(mp.group(1))
+    else:
+        return None
+    mm, ml = RE_MIN.search(t1), RE_LIM.search(t1)
+    minimo = _num(mm.group(1)) if mm else None
+    limite = _num(ml.group(1)) if (ml and tipo == "pct") else None
+    if minimo and limite and abs(minimo - limite) < 0.01:
+        limite = None
+    return {"codigo": cods[0], "tipo": tipo, "valor": valor, "minimo": minimo, "limite": limite}
 
 
 def extrair_cupons(texto):
-    """Lê mensagens como 'R$ 500 OFF em R$ 1.499 em TODO O SITE: MAPQHFAPEIC'."""
-    texto = (texto or "").replace("\u200b", "")
+    """Lê cupons em vários formatos:
+    'R$ 500 OFF em R$ 1.499 em TODO O SITE: MAPQHFAPEIC'
+    'Cupom: MELI50 — R$ 50 OFF acima de R$ 200'
+    '15% OFF (até R$ 60) acima de R$ 200 → CUPOM15GAME'
+    'R$ 20 OFF: VINTE20'   (sem valor mínimo)"""
+    texto = (texto or "").replace("​", "").replace("*", "").replace("`", "")
     # não copiamos o link de "resgate" da mensagem: ele costuma ser link de afiliado de outra pessoa
     link = ""
+    linhas = [l.strip() for l in texto.splitlines()]
     achados = []
-    for linha in re.split(r"\n(?=\s*(?:R\$|\d{1,2}\s*%))", texto):
-        linha1 = " ".join(linha.split())
-        for m in RE_CUPOM_VALOR.finditer(linha1):
-            cod = m.group(3).upper()
-            if cod in ("TODO", "SITE", "OFF"):
-                continue
-            achados.append({"codigo": cod, "tipo": "valor", "valor": _num(m.group(1)),
-                            "minimo": _num(m.group(2)), "limite": None, "link": link})
-        for m in RE_CUPOM_PCT.finditer(linha1):
-            cod = m.group(4).upper()
-            achados.append({"codigo": cod, "tipo": "pct", "valor": int(m.group(1)),
-                            "minimo": _num(m.group(2)), "limite": _num(m.group(3)) if m.group(3) else None, "link": link})
+    i = 0
+    while i < len(linhas):
+        l = linhas[i]
+        c = _cupom_do_trecho(l)
+        if not c and l and i + 1 < len(linhas):
+            # código ou valor quebrado na linha de baixo
+            c = _cupom_do_trecho(l + " " + linhas[i + 1])
+            if c:
+                i += 1
+        if c:
+            c["link"] = link
+            achados.append(c)
+        i += 1
     vistos, unicos = set(), []
     for c in achados:
         if c["codigo"] not in vistos and c["valor"]:
@@ -517,6 +570,9 @@ def ler_mensagens_do_robo(cfg, e):
             continue
         txt = m.get("text") or m.get("caption") or ""
         cmd = txt.strip().lower()
+        resp = (m.get("reply_to_message") or {}).get("message_id")
+        if resp and tratar_resposta_oferta(cfg, e, resp, txt):
+            continue
         if cmd.startswith("/limpar"):
             e["cupons_ml"] = []
             enviar_texto(ENV["MEU_CHAT_ID"], "🧹 Cupons apagados.")
@@ -584,42 +640,267 @@ def postar_cupons(cfg, e, cupons):
     log(f"  >>> CUPONS POSTADOS: {', '.join(c['codigo'] for c in cupons)}")
 
 
-def ler_canais_de_cupons(cfg, e):
-    """Lê, com a SUA conta do Telegram, os canais de cupons configurados e pega só os códigos."""
-    canais = cfg.get("canais_de_cupons") or []
-    if not canais:
-        return []
+def _urls_da_mensagem(m):
+    urls = re.findall(r"https?://[^\s<>\"')\]]+", m.message or "")
+    for ent in (getattr(m, "entities", None) or []):
+        u = getattr(ent, "url", None)
+        if u:
+            urls.append(u)
+    for linha in (getattr(m, "buttons", None) or []):
+        for bt in linha:
+            u = getattr(bt, "url", None)
+            if u:
+                urls.append(u)
+    vistos, out = set(), []
+    for u in urls:
+        u = u.rstrip(".,;")
+        if u not in vistos:
+            vistos.add(u)
+            out.append(u)
+    return out
+
+
+def ler_canais(cfg, e):
+    """Lê, com a SUA conta do Telegram, os canais de cupons e de ofertas configurados."""
+    canais_c = list(cfg.get("canais_de_cupons") or [])
+    canais_o = list(cfg.get("canais_de_ofertas") or [])
+    if not (canais_c or canais_o):
+        return [], []
     if not (ENV["TG_API_ID"] and ENV["TG_API_HASH"] and ENV["TG_SESSION"]):
-        log("  (canais de cupons configurados, mas faltam TG_API_ID / TG_API_HASH / TG_SESSION)")
-        return []
+        log("  (canais configurados, mas faltam TG_API_ID / TG_API_HASH / TG_SESSION)")
+        return [], []
     try:
         from telethon.sync import TelegramClient
         from telethon.sessions import StringSession
     except ImportError:
         log("  (telethon não instalado)")
-        return []
-    novos = []
-    limite_idade = time.time() - 24 * 3600
+        return [], []
+    cupons, ofertas = [], []
+    idade_cupom = time.time() - 24 * 3600
+    idade_oferta = time.time() - float(cfg.get("ofertas_idade_max_horas", 3)) * 3600
     with TelegramClient(StringSession(ENV["TG_SESSION"]), int(ENV["TG_API_ID"]), ENV["TG_API_HASH"],
                         receive_updates=False) as cli:
-        for canal in canais:
+        for canal in dict.fromkeys(canais_c + canais_o):
             try:
                 ultimo = int(e["canais_lidos"].get(canal, 0))
                 maior = ultimo
-                msgs = cli.get_messages(canal, limit=30, min_id=ultimo)
+                msgs = cli.get_messages(canal, limit=40, min_id=ultimo)
                 for m in reversed(list(msgs)):
                     maior = max(maior, m.id)
-                    if m.date and m.date.timestamp() < limite_idade:
-                        continue
-                    achados = extrair_cupons(m.message or "")
-                    if achados:
-                        log(f"  canal {canal}: {len(achados)} cupom(ns) na mensagem {m.id}")
-                        novos += achados
+                    ts = m.date.timestamp() if m.date else time.time()
+                    texto = m.message or ""
+                    if canal in canais_c and ts >= idade_cupom:
+                        achados = extrair_cupons(texto)
+                        if achados:
+                            log(f"  canal {canal}: {len(achados)} cupom(ns) na mensagem {m.id}")
+                            cupons += achados
+                    if canal in canais_o and ts >= idade_oferta:
+                        o = extrair_oferta(cfg, texto, _urls_da_mensagem(m))
+                        if o:
+                            o["origem"] = f"{canal}#{m.id}"
+                            ofertas.append(o)
                 e["canais_lidos"][canal] = maior
             except Exception as ex:
                 log(f"  canal {canal}: ERRO {str(ex)[:150]}")
-                SAUDE.setdefault("telegram_cupons", {"ok": 0, "erro": ""})["erro"] = f"{canal}: {str(ex)[:150]}"
-    return novos
+                SAUDE.setdefault("telegram_canais", {"ok": 0, "erro": ""})["erro"] = f"{canal}: {str(ex)[:150]}"
+    return cupons, ofertas
+
+
+# ---------------------------------------------------------------- ofertas de outros canais
+def loja_do_link(u):
+    h = urlsplit(u).netloc.lower()
+    if any(x in h for x in ("mercadolivre", "mercadolibre", "meli.la", "mlb.")):
+        return "mercadolivre"
+    if "shopee" in h or "shp.ee" in h:
+        return "shopee"
+    if "amazon" in h or "amzn" in h:
+        return "amazon"
+    if "magazineluiza" in h or "magalu" in h:
+        return "magalu"
+    return None
+
+
+def resolver_link(u):
+    """Segue o redirecionamento do link encurtado e devolve o link LIMPO do produto (sem afiliado de ninguém)."""
+    final = u
+    try:
+        r = requests.get(u, headers={"User-Agent": UA}, timeout=12, allow_redirects=True)
+        final = r.url or u
+    except Exception:
+        pass
+    m = re.search(r"https?://(?:www\.)?mercadoli(?:vre|bre)\.com\.br/[^?#\s]*?/p/(MLB\d+)", final) or \
+        re.search(r"https?://(?:www\.)?mercadoli(?:vre|bre)\.com\.br/p/(MLB\d+)", final)
+    if m:
+        return f"https://www.mercadolivre.com.br/p/{m.group(1)}"
+    m = re.search(r"https?://(?:produto|articulo)\.mercadoli(?:vre|bre)\.com\.br/(MLB-?\d+)[^?#\s]*", final)
+    if m:
+        return m.group(0)
+    m = re.search(r"https?://shopee\.com\.br/[^?#\s]*?(?:-i\.|/product/)(\d+)[./](\d+)", final)
+    if m:
+        return f"https://shopee.com.br/product/{m.group(1)}/{m.group(2)}"
+    p = urlsplit(final)
+    if loja_do_link(final) and "/sec/" not in p.path and "/social/" not in p.path:
+        return urlunsplit((p.scheme, p.netloc, p.path, "", ""))
+    return None   # não deu para limpar (ex.: link curto bloqueado)
+
+
+def _precos_do_texto(texto):
+    """Preços do post, ignorando os valores que fazem parte de cupom (R$ X OFF em R$ Y)."""
+    t = texto
+    for rx in (RE_VAL, RE_MIN, RE_LIM):
+        t = rx.sub(" ", t)
+    vals = []
+    for m in re.finditer(r"R\$\s*([\d.]+(?:,\d{1,2})?)", t):
+        v = _num(m.group(1))
+        if v and v >= 1:
+            vals.append(v)
+    return vals
+
+
+def _titulo_do_texto(texto):
+    cands = []
+    for l in (texto or "").splitlines()[:8]:
+        l2 = re.sub(r"https?://\S+", "", l)
+        l2 = re.sub(r"^[^\wÀ-ú]+", "", l2).strip(" *_-–:|")
+        if len(l2) < 8 or "R$" in l2 or re.search(r"cupom|c[oó]digo|link|compre|corre|promo[cç][aã]o rel[aâ]mpago", l2, re.I):
+            continue
+        cands.append(l2)
+    return max(cands[:4], key=len) if cands else ""
+
+
+def extrair_oferta(cfg, texto, urls):
+    lojas_ok = cfg.get("lojas_ofertas") or ["mercadolivre", "shopee"]
+    link_orig, loja = None, None
+    for u in urls:
+        lj = loja_do_link(u)
+        if lj and lj in lojas_ok:
+            link_orig, loja = u, lj
+            break
+    if not link_orig:
+        return None
+    precos = _precos_do_texto(texto)
+    if not precos:
+        return None
+    titulo = _titulo_do_texto(texto)
+    if not titulo:
+        return None
+    m = re.search(r"\bde\s*:?\s*R\$\s*([\d.]+(?:,\d{1,2})?)[^\n]{0,40}?\bpor\s*:?\s*R\$\s*([\d.]+(?:,\d{1,2})?)", texto, re.I)
+    if m:
+        orig, preco = _num(m.group(1)), _num(m.group(2))
+    else:
+        preco = min(precos)
+        orig = max(precos) if len(precos) > 1 and max(precos) > preco else None
+    cupons = extrair_cupons(texto)
+    codigos = [c["codigo"] for c in cupons]
+    if not codigos:
+        mc = re.search(r"cupom\s*:?\s*([A-Z0-9]{5,20})\b", texto)
+        if mc and mc.group(1) not in PALAVRAS_NAO_CODIGO:
+            codigos = [mc.group(1)]
+    return {"loja_id": loja, "link_original": link_orig, "titulo": titulo[:150],
+            "preco": preco, "preco_original": orig, "codigos": codigos}
+
+
+def shopee_link_afiliado(url):
+    app_id, secret = ENV["SHOPEE_APP_ID"], ENV["SHOPEE_SECRET"]
+    if not (app_id and secret):
+        return None
+    query = 'mutation{generateShortLink(input:{originUrl:%s,subIds:["promosvivi"]}){shortLink}}' % json.dumps(url)
+    payload = json.dumps({"query": query}, separators=(",", ":"))
+    ts = str(int(time.time()))
+    sig = hashlib.sha256((app_id + ts + payload + secret).encode()).hexdigest()
+    try:
+        r = requests.post("https://open-api.affiliate.shopee.com.br/graphql", data=payload.encode(),
+                          headers={"Content-Type": "application/json",
+                                   "Authorization": f"SHA256 Credential={app_id}, Timestamp={ts}, Signature={sig}"},
+                          timeout=20)
+        return ((r.json().get("data") or {}).get("generateShortLink") or {}).get("shortLink")
+    except Exception as ex:
+        log(f"  (Shopee não gerou link: {ex})")
+        return None
+
+
+def oferta_para_post(of, link):
+    o = {"fonte": of["loja_id"], "loja": {"mercadolivre": "Mercado Livre", "shopee": "Shopee"}.get(of["loja_id"], of["loja_id"]),
+         "chave": "canal:" + (of.get("link_limpo") or of["titulo"]),
+         "titulo": of["titulo"], "preco": of["preco"], "preco_original": of.get("preco_original"),
+         "link": link, "imagem": None, "cupom_loja": ""}
+    o["preco_final"] = o["preco"]
+    o["desconto"] = int(round((1 - o["preco"] / o["preco_original"]) * 100)) if o.get("preco_original") else 0
+    o["cupons_post"] = of.get("codigos") or []
+    return o
+
+
+def publicar_oferta_pronta(cfg, e, o):
+    hoje = agora().strftime("%Y-%m-%d")
+    if e["dia"].get("data") != hoje:
+        e["dia"] = {"data": hoje, "posts": 0}
+    if e["dia"]["posts"] >= (cfg.get("canal") or {}).get("max_posts_por_dia", 40):
+        log("  limite diário de posts atingido")
+        return False
+    ok = enviar_post(ENV["CANAL_ID"], msg_canal(cfg, o), o.get("imagem"))
+    enviar_texto(ENV["MEU_CHAT_ID"], "📋 Copie e cole no WhatsApp:\n\n" + msg_whatsapp(cfg, o))
+    if ok:
+        e["postados"][o["chave"]] = {"ts": int(time.time()), "preco": o["preco"]}
+        e["dia"]["posts"] += 1
+        log(f"  >>> POSTADO (canal de ofertas): {brl(o['preco'])} {o['titulo'][:60]}")
+    return ok
+
+
+def processar_ofertas_de_canais(cfg, e, ofertas):
+    agora_ts = int(time.time())
+    for k in list(e["pendentes"]):
+        if e["pendentes"][k].get("ts", 0) < agora_ts - 12 * 3600:
+            del e["pendentes"][k]
+    max_dia = int(cfg.get("max_ofertas_para_voce_por_dia", 40))
+    enviadas_hoje = sum(1 for v in e["ofertas_vistas"].values() if v.get("ts", 0) > agora_ts - 86400)
+    for of in ofertas:
+        of["link_limpo"] = resolver_link(of["link_original"])
+        chave = of["link_limpo"] or f"{of['titulo']}|{of['preco']}"
+        if chave in e["ofertas_vistas"]:
+            continue
+        if enviadas_hoje >= max_dia:
+            log("  limite diário de ofertas de canais atingido")
+            break
+        e["ofertas_vistas"][chave] = {"ts": agora_ts, "preco": of["preco"]}
+        enviadas_hoje += 1
+        # Shopee com API: 100% automático
+        if of["loja_id"] == "shopee" and of["link_limpo"]:
+            meu = shopee_link_afiliado(of["link_limpo"])
+            if meu:
+                publicar_oferta_pronta(cfg, e, oferta_para_post(of, meu))
+                continue
+        # Mercado Livre (ou Shopee sem API): você gera o link e responde a mensagem
+        o = oferta_para_post(of, of["link_limpo"] or "(link do produto)")
+        abrir = of["link_limpo"] or of["link_original"]
+        aviso = ("🟡 <b>Oferta nova — responda ESTA mensagem com o seu link de afiliada</b>\n"
+                 f"1) Abra no app: {html.escape(abrir)}\n"
+                 "2) Toque em <b>Compartilhar</b> e copie o seu link\n"
+                 "3) <b>Responda</b> esta mensagem colando o link (ou responda <i>pular</i>)\n\n")
+        if not of["link_limpo"]:
+            aviso += "⚠️ Não consegui limpar o link de origem — confira se é o produto certo.\n\n"
+        mid = enviar_post(ENV["MEU_CHAT_ID"], aviso + msg_canal(cfg, o, assinatura=False))
+        if mid and mid is not True:
+            e["pendentes"][str(mid)] = {"ts": agora_ts, "oferta": of}
+            log(f"  oferta pendente enviada para você: {of['titulo'][:60]}")
+
+
+def tratar_resposta_oferta(cfg, e, resp_id, txt):
+    pend = e["pendentes"].get(str(resp_id))
+    if not pend:
+        return False
+    of = pend["oferta"]
+    if re.match(r"\s*(pular|nao|não|skip|x)\b", txt, re.I):
+        del e["pendentes"][str(resp_id)]
+        enviar_texto(ENV["MEU_CHAT_ID"], "👍 Oferta ignorada.")
+        return True
+    m = re.search(r"https?://\S+", txt)
+    if not m:
+        enviar_texto(ENV["MEU_CHAT_ID"], "Não achei um link na sua resposta. Responda a oferta colando o link de afiliada.")
+        return True
+    publicar_oferta_pronta(cfg, e, oferta_para_post(of, m.group(0).rstrip(".,")))
+    del e["pendentes"][str(resp_id)]
+    enviar_texto(ENV["MEU_CHAT_ID"], "✅ Postado no canal com o seu link!")
+    return True
 
 
 # ---------------------------------------------------------------- mensagens
@@ -644,6 +925,8 @@ def bloco_preco(cfg, o, html_ok):
         L.append("👉 Digite o código no carrinho antes de pagar" if o.get("cupom_geral") else "👉 Ative o cupom na página do produto antes de comprar")
     else:
         L.append(f"✅ {B('Por: ' + brl(o['preco']))}" + (f"  (-{o['desconto']}%)" if o.get('desconto') else ""))
+    for c in o.get("cupons_post") or []:
+        L.append(f"🎟️ Cupom: {C(c)}")
     for c in cupons_extras(cfg, o):
         L.append(f"🎟️ Cupom extra: {C(c)}")
     return L
@@ -841,11 +1124,13 @@ def main():
     posts = []
     ler_mensagens_do_robo(cfg, e)
     try:
-        dos_canais = ler_canais_de_cupons(cfg, e)
-        if dos_canais:
-            postar_cupons(cfg, e, guardar_cupons(e, dos_canais))
+        cup_canais, ofertas_canais = ler_canais(cfg, e)
+        if cup_canais:
+            postar_cupons(cfg, e, guardar_cupons(e, cup_canais))
+        if ofertas_canais:
+            processar_ofertas_de_canais(cfg, e, ofertas_canais)
     except Exception as ex:
-        log(f"  (leitura dos canais de cupons falhou: {str(ex)[:150]})")
+        log(f"  (leitura dos canais falhou: {str(ex)[:150]})")
     CUPONS_GERAIS[:] = list(e["cupons_ml"])
     try:
         rodar_alertas(cfg, e, posts)

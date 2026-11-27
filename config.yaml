@@ -60,6 +60,17 @@ canais_de_cupons: ["@promotomcupons"]
 postar_cupons_no_canal: true
 
 # ---------------------------------------------------------------------
+# 3c) CANAIS DE OFERTAS QUE O ROBÔ LÊ (com a sua conta do Telegram)
+#     Ele pega produto + preço + cupom e monta o post NO SEU FORMATO.
+#     Mercado Livre: te manda a oferta e você responde com o seu link.
+#     Shopee: converte sozinho para o seu link (quando a API for liberada).
+# ---------------------------------------------------------------------
+canais_de_ofertas: ["@promotom"]
+lojas_ofertas: ["mercadolivre"]   # só Mercado Livre
+ofertas_idade_max_horas: 3     # ignora ofertas mais antigas que isso
+max_ofertas_para_voce_por_dia: 40
+
+# ---------------------------------------------------------------------
 # 4) TEXTO DO SEU GRUPO
 # ---------------------------------------------------------------------
 assinatura: "📢 Mais promoções no grupo!"
