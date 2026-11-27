@@ -52,6 +52,14 @@ cupons:
   mercadolivre: []  # ex.: ["MELIBF — 10% off (limite R$ 50)"]
 
 # ---------------------------------------------------------------------
+# 3b) CANAIS DE CUPONS QUE O ROBÔ LÊ (com a sua conta do Telegram)
+#     Coloque o @ do canal (ou o link t.me/...). Ele pega SÓ os códigos
+#     novos e posta no seu canal, no seu formato (sem os links dos outros).
+# ---------------------------------------------------------------------
+canais_de_cupons: ["@promotomcupons"]
+postar_cupons_no_canal: true
+
+# ---------------------------------------------------------------------
 # 4) TEXTO DO SEU GRUPO
 # ---------------------------------------------------------------------
 assinatura: "📢 Mais promoções no grupo!"
